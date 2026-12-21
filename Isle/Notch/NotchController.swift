@@ -12,6 +12,8 @@ final class NotchModel: ObservableObject {
     @Published var hasNotch = true
     /// Mouse is on the menu bar next to the notch: shrink back to the notch so menu items show.
     @Published var menuReveal = false
+    /// A full-screen app covers the island's screen: only notifications and the HUD show.
+    @Published var fullscreen = false
     /// Volume / brightness HUD currently shown in the collapsed island.
     @Published var hud: HUDInfo?
     /// A file / image is being dragged near the notch: show the drop zone.
@@ -215,6 +217,8 @@ final class NotchController {
     private var scrollIdle: DispatchWorkItem?
     private var dragChangeCount = NSPasteboard(name: .drag).changeCount
     private var fileDrag = false
+    private var fullscreenTimer: Timer?
+    private var spaceObservers: [NSObjectProtocol] = []
 
     init(spotify: SpotifyController) {
         self.spotify = spotify
@@ -261,6 +265,21 @@ final class NotchController {
             .sink { [weak p] expanded, drop in p?.ignoresMouseEvents = !(expanded || drop) }
             .store(in: &cancellables)
 
+        // Full-screen apps (a video on the TV, a game): hide the island, but still let
+        // notifications and the volume / brightness HUD through.
+        model.$fullscreen
+            .combineLatest(model.$hud.map { $0 != nil }, AgentsService.shared.$toast.map { $0 != nil })
+            .removeDuplicates { $0 == $1 }
+            .sink { [weak p] fullscreen, hud, toast in
+                let visible = !fullscreen || hud || toast
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.25
+                    p?.animator().alphaValue = visible ? 1 : 0
+                }
+            }
+            .store(in: &cancellables)
+        startFullscreenWatch()
+
         let onMove: (NSEvent) -> Void = { [weak self] event in
             let type = event.type
             MainActor.assumeIsolated { self?.handleMouse(type) }
@@ -288,6 +307,10 @@ final class NotchController {
     }
 
     func stop() {
+        fullscreenTimer?.invalidate()
+        fullscreenTimer = nil
+        spaceObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
+        spaceObservers = []
         monitors.forEach { NSEvent.removeMonitor($0) }
         monitors = []
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
@@ -377,7 +400,64 @@ final class NotchController {
 
     // MARK: - File drag → drop zone
 
+    // MARK: - Full screen
+
+    private func startFullscreenWatch() {
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.activeSpaceDidChangeNotification, NSWorkspace.didActivateApplicationNotification] {
+            spaceObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                // The space switch animates; check once it has settled too.
+                MainActor.assumeIsolated { self?.updateFullscreen() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { MainActor.assumeIsolated { self?.updateFullscreen() } }
+            })
+        }
+        // Browsers can enter full screen without a space switch (or the switch can be missed).
+        fullscreenTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.updateFullscreen() }
+        }
+        updateFullscreen()
+    }
+
+    private func updateFullscreen() {
+        guard let screen else { return }
+        let full = Self.hasFullscreenWindow(on: screen)
+        guard full != model.fullscreen else { return }
+        model.fullscreen = full
+        if full {
+            collapseWork?.cancel()
+            model.dropMode = false
+            withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) { model.expanded = false }
+        }
+        IsleLog.write("notch: fullscreen=\(full)")
+    }
+
+    /// True when a normal app window covers the whole screen, menu bar area included: a
+    /// full-screen space, or a browser video in full screen. Window bounds and layers are readable
+    /// without Screen Recording permission.
+    static func hasFullscreenWindow(on screen: NSScreen) -> Bool {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]],
+              let primaryHeight = NSScreen.screens.first?.frame.height else { return false }
+        // CG window bounds: origin at the top-left of the primary display, y down.
+        let f = screen.frame
+        let target = CGRect(x: f.minX, y: primaryHeight - f.maxY, width: f.width, height: f.height)
+        let me = ProcessInfo.processInfo.processIdentifier
+        for w in list {
+            guard (w[kCGWindowLayer as String] as? Int) == 0,
+                  (w[kCGWindowOwnerPID as String] as? Int32) != me,
+                  (w[kCGWindowAlpha as String] as? Double ?? 1) > 0.5,
+                  let b = w[kCGWindowBounds as String] as? NSDictionary,
+                  let r = CGRect(dictionaryRepresentation: b) else { continue }
+            if abs(r.minX - target.minX) < 2, abs(r.minY - target.minY) < 2,
+               r.width >= target.width - 2, r.height >= target.height - 2 {
+                return true
+            }
+        }
+        return false
+    }
+
     private func handleMouse(_ type: NSEvent.EventType) {
+        // In full screen the island stays hidden: no hover, no drop zone.
+        if model.fullscreen && !model.expanded && !model.dropMode { return }
         switch type {
         case .leftMouseDown:
             dragChangeCount = NSPasteboard(name: .drag).changeCount
